@@ -10,8 +10,12 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        maven("https://jitpack.io") {
+            content { includeGroup("com.github.racra") }
+        }
     }
 }
 
-rootProject.name = "DirtyFrag"
+rootProject.name = "S21-Ultra-Root"
 include(":app")
+include(":md3")

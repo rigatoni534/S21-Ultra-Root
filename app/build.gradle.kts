@@ -1,17 +1,26 @@
 plugins {
-    id("com.android.application")
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.compose.compiler)
 }
 
 android {
     namespace = "df.root"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 0
+        }
+    }
+    ndkVersion = "27.2.12479018"
 
     defaultConfig {
         applicationId = "df.root"
         minSdk = 32
         targetSdk = 36
-        versionCode = 3
-        versionName = "3.0"
+        versionCode = 10
+        versionName = "1.0.0"
+
+        buildConfigField("String", "TARGET_DEVICE", "\"SM-G998U (p3q)\"")
+        buildConfigField("String", "TARGET_BUILD", "\"G998USQSJHZB1\"")
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -23,34 +32,31 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
         release {
+            // Sideloaded build: signed with the local debug key so it installs over adb.
             signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = false
         }
     }
 
-    applicationVariants.all {
-        outputs.all {
-            (this as com.android.build.gradle.internal.api.BaseVariantOutputImpl).outputFileName = "dirtyfrag.apk"
-        }
-    }
-
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_11
-        targetCompatibility = JavaVersion.VERSION_11
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
 
     lint {
         checkReleaseBuilds = false
+        abortOnError = false
     }
 
     buildFeatures {
-        viewBinding = true
+        compose = true
         buildConfig = true
     }
 
     externalNativeBuild {
         cmake {
-            path("src/main/jni/CMakeLists.txt")
+            path = file("src/main/jni/CMakeLists.txt")
+            version = "3.22.1"
         }
     }
 
@@ -62,7 +68,14 @@ android {
 }
 
 dependencies {
-    implementation(libs.androidx.appcompat)
-    implementation(libs.material)
-    implementation(libs.androidx.constraintlayout)
+    implementation(project(":md3"))
+
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.lifecycle.viewmodel.compose)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.material.icons.core)
+
+    debugImplementation(libs.androidx.ui.tooling)
 }
