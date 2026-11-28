@@ -1,5 +1,6 @@
 #include <linux/kallsyms.h>
 #include <linux/module.h>
+#include <linux/sched.h>
 #include <linux/string.h>
 #include <linux/version.h>
 
@@ -61,10 +62,20 @@ struct ksu_lookup_symbol_ctx {
  * pass 2 is the old per-build neighborhood fallback. */
 extern int sprint_symbol(char *buffer, unsigned long address);
 
+/* CONFIG_RANDOMIZE_BASE=y on this device (confirmed in build/device.config)
+ * -- KASLR is live, so _text moves on every boot and there is no fixed
+ * address to hardcode here. (A same-session fix that hardcoded the exact
+ * _text value measured earlier that session was wrong: it's stale after
+ * any reboot, including the ones this bring-up itself causes. Not
+ * re-litigating that mistake here -- see HANDOFF.md.) The device-agnostic
+ * fixed base below is unchanged from upstream; cond_resched() is the real
+ * fix applied here -- see comment at the scan loop below. */
 #define SCAN_KLN_TEXT_BASE	0xffffffc010000000UL
 #define SCAN_KLN_FILE	0xffffffc0102f860cUL
 #define SCAN_KLN_DOWN	(1UL << 20)
 #define SCAN_KLN_UP	(16UL << 20)
+/* cond_resched() every 4096 steps (~16KB of address space per batch). */
+#define SCAN_KLN_RESCHED_MASK	0xfffUL
 static unsigned long ksu_scan_kln_addr;
 
 static int ksu_name_is(const char *buf, const char *want)
@@ -130,6 +141,8 @@ __nocfi void ksu_b_unregister_kretprobe(struct kretprobe *rp)
 	f(rp);
 }
 
+extern unsigned long ksu_kln_addr_param;
+
 noinline static unsigned long ksu_scan_kln(void)
 {
 	static char sbuf[256];
@@ -137,6 +150,26 @@ noinline static unsigned long ksu_scan_kln(void)
 
 	if (ksu_scan_kln_addr)
 		return ksu_scan_kln_addr;
+
+	if (ksu_kln_addr_param) {
+		/* Caller already resolved this boot's kallsyms_lookup_name
+		 * address from a live /proc/kallsyms read and passed it in
+		 * via the kln_addr module param -- skip the brute-force scan
+		 * entirely. Sanity-check it names the right symbol before
+		 * trusting it, same as the scan path does for its own find. */
+		for (j = 0; j < sizeof(sbuf); j++)
+			sbuf[j] = 0;
+		sprint_symbol(sbuf, ksu_kln_addr_param);
+		if (ksu_name_is(sbuf, "kallsyms_lookup_name")) {
+			ksu_scan_kln_addr = ksu_kln_addr_param;
+			pr_info("ksu: kln addr from module param: %lx\n",
+				ksu_kln_addr_param);
+			return ksu_scan_kln_addr;
+		}
+		pr_warn("ksu: kln_addr param %lx does not name kallsyms_lookup_name (got \"%s\"), falling back to scan\n",
+			ksu_kln_addr_param, sbuf);
+	}
+
 	found = 0;
 	/* Pass 1 (device-agnostic): sweep the kernel text range from the
 	 * fixed base, same style as df_self v2 (proven across HZC2 boots,
@@ -151,6 +184,8 @@ noinline static unsigned long ksu_scan_kln(void)
 			found = a;
 			break;
 		}
+		if ((a & SCAN_KLN_RESCHED_MASK) == 0)
+			cond_resched();
 	}
 	/* Pass 2 (fallback): old per-build neighborhood scan. Only needed
 	 * if the fixed-base sweep missed (unusual text base). */
@@ -164,6 +199,8 @@ noinline static unsigned long ksu_scan_kln(void)
 				found = a;
 				break;
 			}
+			if ((a & SCAN_KLN_RESCHED_MASK) == 0)
+				cond_resched();
 		}
 	}
 	if (found) {
@@ -446,6 +483,8 @@ int __init ksu_init_symbol_resolver()
 	}
 	pr_info("ksu: resolver ready (%d/%d symbols)\n", KSU_NSYMS - missing,
 		KSU_NSYMS);
+	pr_info("ksu trace: INIT task_work_add resolved to 0x%lx (name=%s)\n",
+		ksu_symtab[KSU_TASK_WORK_ADD], ksu_sym_names[KSU_TASK_WORK_ADD]);
 #if !ALWAYS_HAVE_ON_EACH_SYMBOL
     kallsyms_on_each_symbol_fn = find_kernel_symbol_exact("kallsyms_on_each_symbol");
     if (!kallsyms_on_each_symbol_fn) {

@@ -130,6 +130,18 @@ struct patch_text_info {
 // not a big problem because we are in stop_machine.
 // ^1: https://github.com/NothingOSS/android_kernel_device_modules_6.1_nothing_mt6878/blob/957dac185efe46cbf6336b0fff9516d84c8cd78f/drivers/misc/mediatek/mkp/mkp_main.c#L29
 // ^2: https://github.com/torvalds/linux/commit/c0eb315ad9719e41ce44708455cc69df7ac9f3f8
+//
+// Only used by ksu_patch_text()'s #else branch below, which is itself compiled
+// out under CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT (patch_text is confirmed
+// non-functional on this Samsung target: STRICT_KERNEL_RWX + RKP block
+// set_memory_rw). Guard this helper the same way: __set_fixmap and
+// __flush_dcache_area/__flush_icache_range are NOT EXPORT_SYMBOL'd by this
+// kernel (verified against the real Samsung source tree), so leaving this
+// function unguarded makes an out-of-tree module fail to insmod at all
+// (kernel: "Unknown symbol __set_fixmap (err -2)") even though the function
+// is provably dead code on this build -- the public entry point below never
+// calls it when the flag is set.
+#ifndef CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT
 static int ksu_patch_text_nosync(void *dst, void *src, size_t len, int flags)
 {
     pr_debug("patch dst=0x%lx src=0x%lx len=%ld\n", (unsigned long)dst, (unsigned long)src, len);
@@ -187,6 +199,7 @@ static int ksu_patch_text_cb(void *arg)
 
     return ret;
 }
+#endif /* !CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT */
 
 int ksu_patch_text(void *dst, void *src, size_t len, int flags)
 {

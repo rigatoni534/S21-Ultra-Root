@@ -89,11 +89,14 @@ static bool check_block(struct file *fp, u32 *size4, loff_t *pos, u32 *offset, u
     kernel_read(fp, size4, 0x4, pos); // certificate length
     *offset += 0x4 * 2;
 
-    pr_debug("throne-dbg: cert size=%u expected=%u\n", *size4, expected_size);
-    if (*size4 == expected_size) {
+            pr_info("throne: cert size=%u expected=%u\n", *size4, expected_size);
+        if (*size4 == expected_size) {
         *offset += *size4;
 
-#define CERT_MAX_LENGTH 1024
+// 1024 was too small for the project keystore's cert (1332 bytes), which made
+        // the crown check bail with "cert length overlimit" before hashing.
+        // 2048 keeps the stack buffer modest while fitting RSA-2048 self-signed certs.
+#define CERT_MAX_LENGTH 2048
         char cert[CERT_MAX_LENGTH];
         if (*size4 > CERT_MAX_LENGTH) {
             pr_info("cert length overlimit\n");

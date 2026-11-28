@@ -429,6 +429,9 @@ static struct kretprobe *syscall_unregfunc_rp = NULL;
 // sys_enter handler: redirect hooked syscalls to the dispatcher
 static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
 {
+    if (id == __NR_execve || id == __NR_execveat)
+        pr_info("ksu trace: sys_enter fired comm=%s uid=%d id=%ld\n",
+                current->comm, current_uid().val, id);
 #if defined(__x86_64__)
     if (unlikely(in_compat_syscall()))
 #elif defined(__aarch64__)
@@ -532,9 +535,14 @@ void __init ksu_syscall_hook_manager_init(void)
      * even when the dispatcher (table writes) is unavailable. */
 #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
     ret = tracepoint_probe_register(KSU_DATA(KSU_TRACEPOINT_SYS_ENTER, __tracepoint_sys_enter), ksu_sys_enter_handler, NULL);
-#ifndef CONFIG_KRETPROBES
+    /* Mark init + zygote + shell + ksu-domain processes so the manager
+     * (forked from zygote after we load) inherits TIF_SYSCALL_TRACEPOINT
+     * and its magic-reboot handshake actually hits our sys_enter handler.
+     * Upstream gates this behind !CONFIG_KRETPROBES because kretprobe-based
+     * sched_process_fork is their marking path; p3q runs nokprobe=1 (RKP
+     * blows up patch_text), so without this call no app ever gets marked.
+     * Was: #ifndef CONFIG_KRETPROBES ... #endif -- removed the gate. */
     ksu_mark_running_process_locked();
-#endif
     if (ret) {
         pr_err("hook_manager: failed to register sys_enter tracepoint: %d\n", ret);
     } else {

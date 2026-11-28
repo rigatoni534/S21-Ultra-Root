@@ -18,4 +18,8 @@ void ksu_su_grant_on_exec(struct pt_regs *regs, long id);
 // Queue async root grant for current (task_work, sleepable)
 int ksu_su_grant_current_async(void);
 
+// Queue the real grant task_work after a short hrtimer delay (lets the
+// exec that detected su fully settle first -- see ksu_su_grant_on_exec).
+void ksu_su_grant_schedule_deferred(void);
+
 #endif

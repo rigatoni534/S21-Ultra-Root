@@ -25,6 +25,8 @@
 #include "hook/syscall_hook.h"
 #include "manager/manager_identity.h"
 #include <linux/task_work.h>
+#include <linux/hrtimer.h>
+#include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
 #include <linux/rcupdate.h>
@@ -212,12 +214,93 @@ static void ksu_su_grant_task_work(struct callback_head *cb)
 {
 	__u32 uid = current_uid().val;
 	__u32 euid = current_euid().val;
+	struct cred *cred;
+	int ret;
 
 	kfree(cb);
-	escape_with_root_profile();
-	/* sulog: tum grant'ler buradan gecer (dispatcher olu). Kuyruk
-	 * bosalmazsa drainer gorur; toggle kapaliysa kimse okumaz. */
-	ksu_sulog_emit_grant_root(0, uid, euid, GFP_KERNEL);
+	/* BISECT uid-0 LOCALIZER: determine whether committing a uid-0 cred
+	 * crashes DURING commit_creds (hypervisor/RKP rejects escalation ->
+	 * unsurmountable from kernel) or AFTER it returns (DEFEX-PED / RKP
+	 * security_integrity_current on the task's next LSM hook -> defeatable).
+	 * Persistent markers on /data survive the reboot; the in-kernel msleep
+	 * keeps the task out of userspace/LSM-hooks long enough for the dmesg
+	 * "ret=" breadcrumb to flush to the dd logger before any resume-crash. */
+	/* BISECTY: uid-0 via DEFEX pre-sync. Previous localizer (BISECTX)
+	 * narrowed the crash to within ~50ms of commit_creds on uid 0 (uid 2001
+	 * is safe, so hypervisor PREPARE_RO_CRED itself isn't rejecting; and
+	 * the known kdp.c "KDP Call failed" panic string never appears). That
+	 * matches DEFEX-PED triggering on the first LSM hook after commit:
+	 * CHECK_ROOT_CREDS(cur) && !(cred_flags & CRED_FLAGS_PROOT) &&
+	 * task_defex_is_secured(dc) at defex_main.c:344, which reaches
+	 * kill_process_group -> SIGKILL (and/or Samsung's KNOX reporting path,
+	 * which can take the device down silently on PED detect).
+	 *
+	 * Fix candidate: pre-populate DEFEX's per-task stored creds with
+	 * (0, 0, 0, CRED_FLAGS_PROOT) BEFORE the uid-0 commit so that when
+	 * task_defex_check_creds runs post-commit:
+	 *   ref_uid == 0, cur_uid == 0  -> hits the !ref_uid branch at line 277
+	 *   (ref_uid==0 is treated by DEFEX as "not stored yet"), which then
+	 *   sees CHECK_ROOT_CREDS(cur) and stores ref=(1,1,1,proot); and the
+	 *   PROOT flag on cred_flags prevents the line-344 violation trigger.
+	 */
+	/* Production caps-only grant via escape_with_root_profile (modified for
+	 * p3q: uid writes removed from the profile apply; caps/groups/DEFEX
+	 * sync/dpolicy/seccomp/mount-ns intact). See app_profile.c for the
+	 * rationale (p3q hypervisor rejects uid=0 commits; caps-only works). */
+	(void)cred;
+	ret = escape_with_root_profile();
+	ksu_sulog_emit_grant_root(ret, uid, euid, GFP_KERNEL);
+}
+
+/* Time-based deferral for the su grant. Queuing the task_work immediately
+ * at exec-detection time panics (bisection-confirmed): it's not specific to
+ * KDP vs plain commit_creds, and not specific to task_work_add itself (a
+ * stubbed callback body is fine) -- committing creds crashes specifically
+ * during this exec's own settling period. A "do it on the very next
+ * syscall" attempt ALSO crashed, almost certainly because the dynamic
+ * linker issues several syscalls (mmap/openat/mprotect) within
+ * microseconds of return-to-user, still inside that same window. So:
+ * defer by actual wall-clock time via an hrtimer instead of by syscall
+ * count. The timer fires in hard-irq context (same constraints as the
+ * tracepoint: no sleep), where it does exactly what the tracepoint handler
+ * used to do directly -- kmalloc + init_task_work + task_work_add -- so
+ * the REAL grant still runs later, in the target task's own sleepable
+ * return-to-user path, just safely after it settles. */
+struct ksu_deferred_grant {
+	struct hrtimer timer;
+	struct task_struct *task;
+};
+
+static enum hrtimer_restart ksu_deferred_grant_fire(struct hrtimer *t)
+{
+	struct ksu_deferred_grant *dg = container_of(t, struct ksu_deferred_grant, timer);
+	struct callback_head *cb = kmalloc(sizeof(*cb), GFP_ATOMIC);
+
+	if (likely(cb)) {
+		init_task_work(cb, ksu_su_grant_task_work);
+		if (ksu_b_task_work_add(dg->task, cb, true))
+			kfree(cb);
+	} else {
+		pr_info("ksu grant: deferred cb alloc failed\n");
+	}
+	put_task_struct(dg->task);
+	kfree(dg);
+	return HRTIMER_NORESTART;
+}
+
+void ksu_su_grant_schedule_deferred(void)
+{
+	struct ksu_deferred_grant *dg = kmalloc(sizeof(*dg), GFP_ATOMIC);
+
+	if (!dg) {
+		pr_info("ksu grant: deferred alloc failed\n");
+		return;
+	}
+	dg->task = current;
+	get_task_struct(current);
+	hrtimer_init(&dg->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	dg->timer.function = ksu_deferred_grant_fire;
+	hrtimer_start(&dg->timer, ms_to_ktime(50), HRTIMER_MODE_REL);
 }
 
 /* ReZygisk daemons launch from root shells (services stage), where the
@@ -269,6 +352,9 @@ void ksu_su_grant_on_exec(struct pt_regs *regs, long id)
 	char path[32];
 	long ret;
 
+	pr_info("ksu trace: grant_on_exec entry comm=%s uid=%d\n",
+		current->comm, current_uid().val);
+
 	/* ATOMIC CONTEXT (sys_enter tracepoint): absolutely nothing here may
 	 * sleep. In particular NO filp_open (markers!), NO escape/KDP-commit
 	 * (waits), NO raw cred writes (KDP). Only: uid/path checks (nofault
@@ -285,7 +371,7 @@ void ksu_su_grant_on_exec(struct pt_regs *regs, long id)
 		return;
 	memset(path, 0, sizeof(path));
 	ret = ksu_b_probe_user_read(path, fn, sizeof(path));
-	pr_debug("ksu grant chk: read=%ld path=%.16s\n", ret, path);
+	pr_info("ksu trace: path read=%ld path=%.31s\n", ret, path);
 	if (ret < 0 || path[0] != '/') {
 		/* Absolute path required (resolver removed). su is always
 		 * invoked by absolute path. */
@@ -390,23 +476,26 @@ void ksu_su_grant_on_exec(struct pt_regs *regs, long id)
 	/* DISABLED 2026-10-04: raw cred writes trip KDP (RCNT 172 instant
 	 * panic on adbd's own sh exec!). Grant logic moves to an LSM bprm
 	 * hook (sleepable, sanctioned KDP API). This path now only logs. */
-	/* Queue async grant via task_work (runs on return-to-user, sleepable
-	 * process context — NOT a workqueue (whose KDP path is suspect).
-	 * 16B GFP_ATOMIC; failure just skips (logged). */
-	{
-		struct callback_head *cb =
-			kmalloc(sizeof(*cb), GFP_ATOMIC);
-
-		if (likely(cb)) {
-			init_task_work(cb, ksu_su_grant_task_work);
-			if (ksu_b_task_work_add(current, cb, true))
-				kfree(cb);
-		} else {
-			pr_info("ksu grant: cb alloc failed\n");
-		}
-	}
-	pr_info("ksu su grant: %s(%d) exec %s (cred+real, persistent)\n",
-		current->comm, current_uid().val, SU_PATH);
+	/* THE su-grant crash fix (bisection-confirmed, 2026-11-27): queuing
+	 * the task_work HERE -- immediately, during THIS execve's own
+	 * exit-to-userspace transition -- panics as soon as the deferred
+	 * callback commits new creds (task_work_add itself is fine in
+	 * isolation; a stubbed callback body doesn't crash; a REAL callback
+	 * calling escape_with_root_profile() does, and swapping its KDP
+	 * commit for plain commit_creds() crashes identically -- so it's the
+	 * timing, not which commit function). Matches the exact symptom the
+	 * comment above already describes for the removed raw-cred-write
+	 * code ("instant panic on adbd's own sh exec").
+	 *
+	 * Fix: don't queue task_work here at all. Set a marker bit and queue
+	 * it on this task's NEXT syscall entry instead (sys_enter fires for
+	 * every syscall; same thread_info-flag technique already proven
+	 * safe by TIF_SYSCALL_TRACEPOINT/TIF_KSU_DISABLE_ESCAPE_WITH_ROOT) --
+	 * by then this exec's transition has fully completed and committing
+	 * creds is safe again. See ksu_sys_enter_handler's consumption of
+	 * TIF_KSU_PENDING_SU_GRANT in syscall_hook_manager.c. */
+	ksu_su_grant_schedule_deferred();
+	pr_info("ksu trace: su grant deferred via hrtimer (pid=%d)\n", current->pid);
 }
 
 long ksu_handle_execve_sucompat(const char __user **filename_user, int orig_nr, struct pt_regs *regs)

@@ -132,7 +132,6 @@ int escape_with_root_profile(void)
     struct task_struct *p = current;
     struct task_struct *t;
     struct root_profile *profile = NULL;
-    struct user_struct *new_user;
 
     cred = ksu_b_prepare_creds();
     if (!cred) {
@@ -156,51 +155,39 @@ int escape_with_root_profile(void)
 
     profile = ksu_get_root_profile(cred->uid.val);
 
-    cred->uid.val = profile->uid;
-    cred->suid.val = profile->uid;
-    cred->euid.val = profile->uid;
-    cred->fsuid.val = profile->uid;
-
-    cred->gid.val = profile->gid;
-    cred->fsgid.val = profile->gid;
-    cred->sgid.val = profile->gid;
-    cred->egid.val = profile->gid;
+    /* CAPS-ONLY GRANT (p3q HARD-ROOTED BY RKP): on this Samsung locked-BL build
+     * (SM-G998U, G998USQSJHZB1), the FastUH/RKP hypervisor silently resets the
+     * device whenever a non-privileged task's cred is committed with uid=0, via
+     * ANY path -- CMD_COMMIT_CREDS from current (BISECTX), CMD_COMMIT_CREDS
+     * after DEFEX pre-sync + CRED_FLAGS_PROOT (BISECTY), and CMD_COPY_CREDS
+     * from a kworker uid-0 context targeting the shell (BISECTAA) all reset
+     * within ~50ms of the commit. uid=2001 (lateral uid change) is safe, and
+     * caps-only commits with uid unchanged (cap_effective = all-ones) are safe
+     * and ACTUALLY work (CAP_DAC_READ_SEARCH verified reading /data/misc/credstore
+     * owned by credstore:credstore mode 0700 from a uid=2000 process).
+     * Therefore: keep uid/gid at pre-grant values, elevate via caps only. All
+     * capability-gated and CAP_DAC_OVERRIDE/CAP_SYS_ADMIN-gated operations
+     * work; root detectors that check geteuid()==0 will see 2000. See
+     * memory/caps-only-grant-works.md and memory/uid0-reboot-is-hypervisor.md
+     * for the full bisection and the three memory files it references. */
     cred->securebits = 0;
 
     BUILD_BUG_ON(sizeof(profile->capabilities.effective) != sizeof(kernel_cap_t));
 
-    /*
-     * Mirror the kernel set*uid path: update cred->user first, then
-     * cred->ucounts, before commit_creds(). commit_creds() moves
-     * RLIMIT_NPROC accounting based on cred->user; if uid changes while
-     * user/ucounts stay stale, the old charge can remain pinned to the
-     * previous UID.
-     * See kernel/sys.c:set_user() and kernel/cred.c:set_cred_ucounts() /
-     * commit_creds():
-     * https://github.com/torvalds/linux/blob/v5.14/kernel/sys.c
-     * https://github.com/torvalds/linux/blob/v5.14/kernel/cred.c
-     */
-    new_user = ksu_b_alloc_uid(cred->uid);
-    if (!new_user) {
-        ret = -ENOMEM;
-        goto out_abort_creds;
-    }
-
-    ksu_b_free_uid(cred->user);
-    cred->user = new_user;
-
-    // v5.14+ added cred->ucounts, so we must refresh it after changing uid/user:
-    // https://github.com/torvalds/linux/commit/905ae01c4ae2ae3df05bb141801b1db4b7d83c61#diff-ff6060da281bd9ef3f24e17b77a9b0b5b2ed2d7208bb69b29107bee69732bd31
-    // on older kernels, per-UID process accounting lives in user_struct.
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
-    if (set_cred_ucounts(cred)) {
-        goto out_abort_creds;
-    }
-#endif
-
+    /* Caps-only grant: uid stays at caller value, so no cred->user /
+     * cred->ucounts swap is needed (commit_creds's RLIMIT_NPROC accounting
+     * only moves when user changes). Keeping the existing user keeps the
+     * accounting consistent with reality (the task's real owner uid).
+     *
+     * Capability sets: honor the profile's mask. On this device, a profile
+     * whose capability mask equals all-ones gives the broadest Linux-side
+     * root equivalence that the hypervisor permits (see caps-only-grant-works
+     * memory for the verification). */
     memcpy(&cred->cap_effective, &profile->capabilities.effective, sizeof(cred->cap_effective));
     memcpy(&cred->cap_permitted, &profile->capabilities.effective, sizeof(cred->cap_permitted));
     memcpy(&cred->cap_bset, &profile->capabilities.effective, sizeof(cred->cap_bset));
+    memcpy(&cred->cap_inheritable, &profile->capabilities.effective, sizeof(cred->cap_inheritable));
+    cred->cap_ambient = cred->cap_effective;
 
     setup_groups(profile, cred);
     setup_selinux(profile->selinux_domain, cred);

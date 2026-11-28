@@ -18,6 +18,12 @@
 #ifdef CONFIG_KSU_SAMSUNG_KDP
 enum samsung_kdp_cred_command {
     SAMSUNG_KDP_COPY_CREDS = 0,
+    /* Matches the real kernel/cred.c's CMD_COMMIT_CREDS (kernel/include
+     * linux/kdp.h: CMD_COPY_CREDS=0, CMD_COMMIT_CREDS=1, CMD_OVRD_CREDS=2).
+     * This is the command prepare_ro_creds()'s secure-side integrity check
+     * validates against *current* (not an explicit task arg) -- see
+     * ksu_samsung_kdp_commit_creds() below. */
+    SAMSUNG_KDP_COMMIT_CREDS = 1,
 };
 
 typedef struct cred *(*prepare_ro_creds_t)(struct cred *cred, int command, u64 task);
@@ -258,29 +264,96 @@ void ksu_samsung_kdp_exit(void)
 int ksu_samsung_kdp_commit_creds(struct cred *cred)
 {
 #ifdef CONFIG_KSU_SAMSUNG_KDP
-    struct samsung_kdp_commit_work commit_work;
-    bool queued;
+    const struct cred *old_cred;
+    struct cred *ro_cred;
+    bool user_changed;
 
     if (!cred)
         return -EINVAL;
 
-    INIT_WORK(&commit_work.work, samsung_kdp_commit_worker);
-    init_completion(&commit_work.completion);
-    commit_work.target = current;
-    commit_work.old_cred = current_real_cred();
-    commit_work.rw_cred = cred;
-    commit_work.result = -EIO;
+    /*
+     * THE su-grant crash fix. Previously this deferred the KDP install to
+     * a kworker (samsung_kdp_commit_worker) and called prepare_ro_creds()
+     * with SAMSUNG_KDP_COPY_CREDS and the *target* task pointer as the 3rd
+     * arg -- copying the pattern kernel/cred.c uses only at fork time
+     * (copy_creds(): prepare_ro_creds(new, CMD_COPY_CREDS, (u64)p) where p
+     * is the task currently being forked). The secure monitor's
+     * PREPARE_RO_CRED handler validates CMD_COPY_CREDS by checking
+     * new_ro->bp_task == p, which only the fork path's secure-side
+     * pre-registration satisfies; calling it here (granting root to an
+     * *existing*, already-running task, not one being forked, and from a
+     * kworker rather than that task itself) desyncs that check and the
+     * driver panics ("KDP Call failed task=..."), which is the su -c id
+     * crash/reboot.
+     *
+     * The correct command for "install new creds onto an existing task
+     * that is committing its own creds" is CMD_COMMIT_CREDS, exactly what
+     * stock commit_creds() uses under CONFIG_FASTUH_KDP:
+     *   new_ro = prepare_ro_creds(new, CMD_COMMIT_CREDS, 0);
+     *   rcu_assign_pointer(task->real_cred, new_ro);
+     *   rcu_assign_pointer(task->cred, new_ro);
+     * Its secure-side check validates new_ro->bp_task == current instead,
+     * so this must run synchronously, in the target task's own context --
+     * which it already is: escape_with_root_profile() (our only caller)
+     * runs from ksu_su_grant_task_work, a task_work callback that executes
+     * in the target task itself, not the atomic tracepoint handler. So no
+     * workqueue hop is needed (or correct) here at all -- operate on
+     * current directly, exactly mirroring the stock function.
+     */
+    old_cred = current_real_cred();
 
-    get_task_struct(commit_work.target);
-    queued = schedule_work(&commit_work.work);
-    if (!queued) {
-        put_task_struct(commit_work.target);
-        return -EBUSY;
+    pr_info("ksu kdp sync: A pre-prepare pid=%d comm=%s\n", task_pid_nr(current), current->comm);
+    ro_cred = ksu_b_prepare_ro_creds(cred, SAMSUNG_KDP_COMMIT_CREDS, 0);
+    pr_info("ksu kdp sync: B post-prepare ro_cred=%px\n", ro_cred);
+    if (!ro_cred)
+        return -EIO;
+
+    user_changed = ro_cred->user != old_cred->user;
+    if (user_changed) {
+        pr_info("ksu kdp sync: C pre-inc-rlimit\n");
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+        inc_rlimit_ucounts_fn(ro_cred->ucounts, UCOUNT_RLIMIT_NPROC, 1);
+#else
+        atomic_inc(&ro_cred->user->processes);
+#endif
+        pr_info("ksu kdp sync: D post-inc-rlimit\n");
     }
 
-    wait_for_completion(&commit_work.completion);
-    put_task_struct(commit_work.target);
-    return commit_work.result;
+    pr_info("ksu kdp sync: E pre-rcu-assign\n");
+    rcu_assign_pointer(current->real_cred, ro_cred);
+    rcu_assign_pointer(current->cred, ro_cred);
+    pr_info("ksu kdp sync: F pre-assign-pgd\n");
+    ksu_b_kdp_assign_pgd(current);
+    pr_info("ksu kdp sync: G post-assign-pgd\n");
+
+    if (user_changed) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+        dec_rlimit_ucounts_fn(old_cred->ucounts, UCOUNT_RLIMIT_NPROC, 1);
+#else
+        atomic_dec(&old_cred->user->processes);
+#endif
+    }
+    pr_info("ksu kdp sync: H post-user-changed-dec\n");
+
+    /* Matches stock commit_creds()'s "put_cred(new); put_cred(new);" (the
+     * superseded plain cred, usage==1, never shared -- one ref is the
+     * normal task->cred reference that went to ro_cred instead, the other
+     * is the extra ref prepare_ro_creds's copy step accounted for) plus
+     * releasing both of old_cred's references (real_cred + cred both
+     * pointed at it before this call; old_cred is itself an RO/KDP cred
+     * from a previous commit, hence the KDP-aware ksu_put_cred here,
+     * exactly as the existing (now-unused) worker already did). */
+    pr_info("ksu kdp sync: I pre-abort-cred\n");
+    ksu_b_abort_creds(cred);
+    pr_info("ksu kdp sync: J pre-put-old-1\n");
+    ksu_put_cred(old_cred);
+    pr_info("ksu kdp sync: K pre-put-old-2\n");
+    ksu_put_cred(old_cred);
+    pr_info("ksu kdp sync: L done\n");
+
+    pr_info("Samsung KDP credential install (sync) pid=%d uid=%u euid=%u\n",
+            task_pid_nr(current), __kuid_val(ro_cred->uid), __kuid_val(ro_cred->euid));
+    return 0;
 #else
     return commit_creds(cred);
 #endif
