@@ -33,5 +33,7 @@ fun getVersionCode(): Int {
 }
 
 fun getVersionName(): String {
+    // o1s: allow the fork's own version label instead of a bare commit hash
+    System.getenv("KSU_MANAGER_VERSION_NAME")?.takeIf { it.isNotBlank() }?.let { return it }
     return getGitDescribe()
 }

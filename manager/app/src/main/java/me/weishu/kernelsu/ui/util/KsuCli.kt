@@ -405,9 +405,49 @@ fun reboot(reason: String = "") {
     ShellUtils.fastCmd(shell, "/system/bin/svc power reboot $reason || /system/bin/reboot $reason")
 }
 
+/**
+ * o1s: this build grants Linux capabilities but deliberately leaves the uid at 2000.
+ * Attaching a real uid-0 credential makes the Samsung hypervisor reset the device
+ * (HANDOFF §2), so libsu's root check — which runs `id` and looks for `uid=0` — can
+ * never pass here. That is why the home screen used to show a misleading
+ * "Failed to grant root!" banner even though `su` worked perfectly.
+ *
+ * Treat the shell as root when it actually holds the capabilities root needs.
+ */
+private fun shellHasRootCaps(shell: Shell): Boolean = runCatching {
+    // The grant is deferred by ~50 ms; a short settle keeps freshly built shells honest.
+    val out = ShellUtils.fastCmd(shell, "sleep 0.15; grep CapEff /proc/self/status")
+    val hex = out.lineSequence()
+        .firstOrNull { it.trim().startsWith("CapEff:") }
+        ?.substringAfter("CapEff:")?.trim()
+        ?: return@runCatching false
+    val caps = hex.toULongOrNull(16) ?: return@runCatching false
+    val required = (1uL shl 1) or   // CAP_DAC_OVERRIDE
+        (1uL shl 7) or              // CAP_SETUID
+        (1uL shl 16) or             // CAP_SYS_MODULE
+        (1uL shl 21)                // CAP_SYS_ADMIN
+    (caps and required) == required
+}.getOrDefault(false)
+
+private var rootProbeAt = 0L
+private var rootProbeOk = false
+
 fun rootAvailable(): Boolean {
     val shell = getRootShell()
-    return shell.isRoot
+    if (shell.isRoot) return true
+
+    // Called from composition and view models: keep the probe cheap.
+    val now = SystemClock.elapsedRealtime()
+    if (now - rootProbeAt < 3_000) return rootProbeOk
+
+    var ok = shellHasRootCaps(shell)
+    if (!ok) {
+        // The cached shell may predate the module load (or be a plain `sh` fallback).
+        ok = runCatching { withNewRootShell { shellHasRootCaps(this) } }.getOrDefault(false)
+    }
+    rootProbeAt = now
+    rootProbeOk = ok
+    return ok
 }
 
 suspend fun getCurrentKmi(): String = withContext(Dispatchers.IO) {

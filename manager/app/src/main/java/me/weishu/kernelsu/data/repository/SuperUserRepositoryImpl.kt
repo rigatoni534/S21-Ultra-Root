@@ -2,6 +2,7 @@ package me.weishu.kernelsu.data.repository
 
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.ServiceConnection
 import android.os.Handler
 import android.os.IBinder
@@ -13,6 +14,7 @@ import com.topjohnwu.superuser.ipc.RootService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import me.weishu.kernelsu.IKsuInterface
 import me.weishu.kernelsu.Natives
 import me.weishu.kernelsu.data.model.AppInfo
@@ -27,10 +29,35 @@ class SuperUserRepositoryImpl : SuperUserRepository {
         private const val TAG = "SuperUserRepository"
     }
 
+    /**
+     * o1s: this build's root is caps-only (uid stays 2000), so libsu's root
+     * service can fail to connect and the Superuser screen would spin forever.
+     * Bound the wait and fall back to scanning packages in-process.
+     */
+    private fun loadAppListInProcess(): Pair<List<AppInfo>, List<Int>> {
+        val pm = ksuApp.packageManager
+        val apps = pm.getInstalledPackages(0).mapNotNull { pkg ->
+            val ai = pkg.applicationInfo ?: return@mapNotNull null
+            if (ai.isResourceOverlay) return@mapNotNull null
+            AppInfo(
+                label = ai.loadLabel(pm).toString(),
+                packageInfo = pkg,
+                profile = Natives.getAppProfile(pkg.packageName, ai.uid),
+            )
+        }
+        return apps to listOf(0)
+    }
+
     override suspend fun getAppList(): Result<Pair<List<AppInfo>, List<Int>>> = withContext(Dispatchers.IO) {
         runCatching {
-            val result = connectKsuService {
-                Log.w(TAG, "KsuService disconnected")
+            val result = withTimeoutOrNull(4000) {
+                connectKsuService {
+                    Log.w(TAG, "KsuService disconnected")
+                }
+            }
+            if (result == null) {
+                Log.w(TAG, "KsuService unavailable, using in-process package scan")
+                return@runCatching loadAppListInProcess()
             }
 
             var currentBinder = result.first
